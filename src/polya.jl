@@ -229,6 +229,18 @@ end
 
 
 
+# θ ~ Beta(a, b) and 1 - θ as log numbers, θ = X / (X + Y) with X ~ Gamma(a), Y ~ Gamma(b).
+# Computing 1 - θ from a Float64 θ would give an exact zero whenever θ rounds to 1.
+function _beta_split(rng, a, b)
+    x = exp(ULogarithmic, _log_gamma_draw(rng, a))
+    y = exp(ULogarithmic, _log_gamma_draw(rng, b))
+    (x / (x + y), y / (x + y))
+end
+
+# log of a Gamma(a) draw: Distributions' GammaIPSampler identity G * exp(-E / a), G ~ Gamma(a + 1),
+# E ~ Exp(1), kept on the log scale so that it cannot underflow.
+_log_gamma_draw(rng, a) = log(rand(rng, Gamma(a + 1))) - randexp(rng) / a
+
 function Base.rand(rng::AbstractRNG, d::PolyaTreeDistribution)
     n = d.offsets
     α = d.α
@@ -236,8 +248,8 @@ function Base.rand(rng::AbstractRNG, d::PolyaTreeDistribution)
     θs = map(layer -> begin
         j, nj = layer
         m = reshape(nj, 2, 2^(j-1))
-        θl = map(i -> ULogarithmic(rand(rng, Beta((α * ρ(j,i) .+ m[:,i])...))), 1:2^(j-1))
-        mapreduce(θ -> [θ, one(θ) - θ], vcat, θl)
+        θl = map(i -> _beta_split(rng, (α * ρ(j,i) .+ m[:,i])...), 1:2^(j-1))
+        mapreduce(collect, vcat, θl)
         end, enumerate(n))
     if d.median_centered
         θs[1] = ULogarithmic.([0.5; 0.5])

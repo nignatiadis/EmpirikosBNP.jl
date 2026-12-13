@@ -20,6 +20,7 @@ include("polya_split_search.jl")
 include("polya_mh_cache.jl")
 include("polya_batched_likelihood.jl")
 include("polya_tree_offsets.jl")
+include("polya_beta_split.jl")
 
 Random.seed!(1)
 

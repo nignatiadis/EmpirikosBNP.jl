@@ -22,6 +22,7 @@ include("polya_batched_likelihood.jl")
 include("polya_tree_offsets.jl")
 include("polya_beta_split.jl")
 include("polya_pvalue.jl")
+include("polya_pvals_from_draws.jl")
 
 Random.seed!(1)
 

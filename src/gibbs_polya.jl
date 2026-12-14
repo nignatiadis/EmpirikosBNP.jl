@@ -268,66 +268,34 @@ end
 
 
 
-# pvalue function
+# P-values for the Polya tree model from the saved draws b = 1, ..., B.
 
-"""
-   _pval_fun(samples::NealAlgorithm8PolyaSamples, mu_hats; 
-             method=:adaptive, refinement_threshold=0.015, rtol=0.01, show_progress=true)
+# (1 + #{b : |Z̄ᵢ⁽ᵇ⁾| ≥ |Tᵢ|}) / (1 + B), with Z̄ᵢ⁽ᵇ⁾ the imputed null statistics.
+_counting_pvals(Zs, ts) = vec(1 .+ sum(abs.(Zs) .>= abs.(ts); dims = 2)) ./ (size(Zs, 2) + 1)
+_counting_pvals(samples::NealAlgorithm8PolyaSamples, mu_hats) = _counting_pvals(samples.Zs_mat, mu_hats)
 
-Compute p-values for the Polya tree model.
-
-# Arguments
-- `samples`: The samples from the Polya tree MCMC
-- `mu_hats`: The observed values to compute p-values for  
-- `method`: :monte_carlo, :integration, or :adaptive (default)
-- `refinement_threshold`: threshold below which to refine p-values (for adaptive method)
-- `rtol`: relative tolerance for quadrature integration
-- `show_progress`: whether to show progress bars
-"""
-function _pval_fun(samples::NealAlgorithm8PolyaSamples, mu_hats; 
-                  method=:monte_carlo, refinement_threshold=0.015, rtol=0.01, show_progress=true)
-    
-    
-    if method == :monte_carlo
-        # Direct Monte Carlo using Z values
-        n_samples = size(samples.Zs_mat, 2)
-        return vec((1 .+ sum(abs.(samples.Zs_mat) .>= abs.(mu_hats), dims=2)) ./ (n_samples + 1))
-    
-    elseif method == :integration
-        # Full integration for all p-values
-        return _compute_pvals_integration(samples, mu_hats, 1:length(mu_hats); rtol, show_progress)
-    
-    elseif method == :adaptive
-        # First get Monte Carlo p-values
-        pvals_mc = _pval_fun(samples, mu_hats; method=:monte_carlo)
-        
-        # Find which need refinement
-        needs_refinement = pvals_mc .<= refinement_threshold
-        refine_indices = findall(needs_refinement)
-        
-        if isempty(refine_indices)
-            return pvals_mc
-        end
-        
-        # Refine small p-values
-        pvals_refined = _compute_pvals_integration(samples, mu_hats, refine_indices; rtol, show_progress)
-        
-        # Combine results
-        pvals = copy(pvals_mc)
-        pvals[refine_indices] = pvals_refined
-        return pvals
-    
-    else
-        error("Unknown method: $method. Use :monte_carlo, :integration, or :adaptive")
+# Sum over the given draws of each unit's null tail probability given the draw's tree and
+# the unit's cluster variance. Divided by the number of draws: the Rao-Blackwellized p-values.
+function _rb_pval_sums(samples::NealAlgorithm8PolyaSamples, mu_hats, draws = axes(samples.Zs_mat, 2))
+    sums = zeros(length(mu_hats))
+    for b in draws
+        σs = [sqrt(samples.components[b][k].param) for k in @view samples.assignments[:, b]]
+        sums .+= _pval_custom.(samples.gc.data, mu_hats, σs, Ref(samples.realized_pts[b]))
     end
+    sums
 end
 
-function _pval_fun_median(samples::NealAlgorithm8PolyaSamples, mu_hats, median_hats)
-    n_samples = size(samples.Zs_mat, 2)
-    Zs_mat_recentered = samples.Zs_mat .- mu_hats .+ median_hats
-    pvs = vec((1 .+ sum(abs.(Zs_mat_recentered) .>= abs.(median_hats), dims=2)) ./ (n_samples + 1))
-    pvs
-end 
+_rb_pvals(samples::NealAlgorithm8PolyaSamples, mu_hats, draws = axes(samples.Zs_mat, 2)) =
+    _rb_pval_sums(samples, mu_hats, draws) ./ length(draws)
+
+function _pval_fun(samples::NealAlgorithm8PolyaSamples, mu_hats; method = :monte_carlo)
+    method === :monte_carlo && return _counting_pvals(samples, mu_hats)
+    method === :integration && return _rb_pvals(samples, mu_hats)
+    throw(ArgumentError("method must be :monte_carlo or :integration, got :$method"))
+end
+
+_pval_fun_median(samples::NealAlgorithm8PolyaSamples, mu_hats, median_hats) =
+    _counting_pvals(samples.Zs_mat .- mu_hats .+ median_hats, median_hats)
 
 # Two-sided null tail probability of the location given the configuration, when the
 # noise distribution is realized_pt * σ.
@@ -380,39 +348,6 @@ function _pval_tree(kernel::StudentTKernel, config_sample, z, d; rtol)
     in_tail = [abs(lo + hi) >= 2a for (lo, hi) in pieces]
     tail = end_mass(-Inf, points[1]) + end_mass(points[end], Inf) + sum(masses[in_tail])
     min(tail / (tail + sum(masses[.!in_tail])), 1.0)
-end
-
-function _compute_pvals_integration(samples, mu_hats, indices; 
-                                  rtol=0.01, show_progress=true)
-    n_indices = length(indices)
-    n_samples = length(samples.components)
-    pvals = zeros(n_indices)
-    
-    # Get config_samples from the stored gc.data
-    config_samples = samples.gc.data
-    
-    # Progress bar setup
-    desc = n_indices == length(mu_hats) ? "Computing all p-values" : "Refining $(n_indices) p-values"
-    progress = Progress(n_indices; enabled=show_progress, desc=desc)
-    
-    pval_vec = ones(n_samples)
-
-    for (idx, i) in enumerate(indices)        
-        # Average over MCMC samples
-        for j in 1:n_samples
-            # Extract σ
-            σ = sqrt(samples.components[j][samples.assignments[i,j]].param)
-            
-            # Compute p-value
-            pval_vec[j] = _pval_custom(config_samples[i], mu_hats[i], σ, samples.realized_pts[j]; rtol)
-        end
-        
-        pvals[idx] = mean(pval_vec)
-        fill!(pval_vec, 1.0)
-        next!(progress)
-    end
-    
-    return pvals
 end
 
 function _merge_samples(samples::NealAlgorithm8PolyaSamples...)

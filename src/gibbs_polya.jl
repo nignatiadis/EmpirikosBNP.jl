@@ -329,23 +329,57 @@ function _pval_fun_median(samples::NealAlgorithm8PolyaSamples, mu_hats, median_h
     pvs
 end 
 
-function _pval_custom(config_sample, z, σ, realized_pt; rtol=0.01)
-    # Scale the Polya tree by σ
-    scaled_pt = realized_pt * σ  #/ std(realized_pt)=1
-    
-    # Define density function
-    t_density(t) = exp(ULogarithmic, logpdf(scaled_pt, config_sample, t))
-    
-    # Normalize
+# Two-sided null tail probability of the location given the configuration, when the
+# noise distribution is realized_pt * σ.
+_pval_custom(config_sample, z, σ, realized_pt; rtol=0.01) =
+    _pval_quadgk(config_sample, z, realized_pt * σ; rtol)
+
+function _pval_quadgk(config_sample, z, d; rtol)
+    t_density(t) = exp(ULogarithmic, logpdf(d, config_sample, t))
     norm_const = QuadGK.quadgk(t_density, -Inf, Inf; rtol=rtol)[1]
-    
-    # Normalized density
-    normalized_density(t) = t_density(t) / norm_const   
-    
-    # Two-tailed p-value
+    normalized_density(t) = t_density(t) / norm_const
     p_upper = QuadGK.quadgk(normalized_density, abs(z), Inf; rtol=rtol)[1]
     p_lower = QuadGK.quadgk(normalized_density, -Inf, -abs(z); rtol=rtol)[1]
     min(Float64(p_upper + p_lower), 1.0)
+end
+
+_pval_custom(config_sample, z, σ,
+    realized_pt::Distributions.LocationScale{<:Any,<:Any,<:PolyaTree}; rtol=0.01) =
+    _pval_tree(_base_kernel(realized_pt.ρ.pt), config_sample, z, realized_pt * σ; rtol)
+
+_pval_tree(::Nothing, config_sample, z, d; rtol) = _pval_quadgk(config_sample, z, d; rtol)
+
+# With a Student-t base, the null density of s = t / σ is proportional to the product over j
+# of exp(leaf(x_j)) (1 + (x_j - μ₀)^2 / (σ₀^2 ν))^(-(ν + 1) / 2), x_j = (z_j - μ) / σ + s.
+# The leaf factor is constant between the points where some x_j crosses a finest split,
+# so each such piece gets it once and Gauss-Legendre nodes for the smooth factor.
+# The pieces include ±|z| / σ, so each lies inside or outside the tails.
+function _pval_tree(kernel::StudentTKernel, config_sample, z, d; rtol)
+    μ, σ, tree = params(d)
+    (; μ₀, σ₀, ν) = kernel
+    pt = tree.pt
+    vs = [(u - μ) / σ for u in config_sample.configuration]
+    x(v, s) = pt.symmetrized ? abs(v + s) : v + s
+    # 2^J times the leaf probability is the density of the tree relative to its base
+    leaf(s) = exp(sum(v -> _log_prob(tree, x(v, s)), vs) + length(vs) * pt.J * log(2))
+    c = 1 / (σ₀^2 * ν)
+    smooth(s) = exp(-(ν + 1) / 2 * log(prod(v -> 1 + (x(v, s) - μ₀)^2 * c, vs)))
+    function mass((lo, hi))
+        n = max(1, ceil(Int, (hi - lo) / (0.0025 * σ₀)))
+        h = (hi - lo) / 2n
+        δ = h / sqrt(3)
+        h * leaf((lo + hi) / 2) * sum(k -> smooth(lo + (2k - 1) * h - δ) + smooth(lo + (2k - 1) * h + δ), 1:n)
+    end
+    end_mass(lo, hi) = QuadGK.quadgk(s -> leaf(s) * smooth(s), lo, hi; rtol = 1e-12)[1]
+    finest = pt.J == 0 ? Float64[] : pt.stored_splits[pt.J]
+    splits = pt.symmetrized ? [-reverse(finest); finest] : finest
+    a = abs(z) / σ
+    points = sort!([[split - v for v in vs for split in splits]; -a; a])
+    pieces = zip(points[1:end-1], points[2:end])
+    masses = map(mass, pieces)
+    in_tail = [abs(lo + hi) >= 2a for (lo, hi) in pieces]
+    tail = end_mass(-Inf, points[1]) + end_mass(points[end], Inf) + sum(masses[in_tail])
+    min(tail / (tail + sum(masses[.!in_tail])), 1.0)
 end
 
 function _compute_pvals_integration(samples, mu_hats, indices; 

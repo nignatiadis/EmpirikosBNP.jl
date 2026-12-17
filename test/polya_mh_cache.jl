@@ -2,13 +2,21 @@ module PolyaMHReference
 using EmpirikosBNP, Distributions, Random
 const E = EmpirikosBNP
 
-function variance!(vp, data)
+function variance!(vp, data, d)
     current = vp.σ²
     proposal = E.proposal_dist(vp.variance_mh)
     sample = E.VarianceIIDSample(E.IIDSample(data), vp.realized_pt)
-    for _ in Base.OneTo(vp.variance_mh.mh_steps)
-        candidate = rand(proposal)
-        log_acceptance = logpdf(proposal, current) - logpdf(proposal, candidate) +
+    for step in Base.OneTo(vp.variance_mh.mh_steps)
+        if step in (2, 3) && d > 0
+            df = step == 2 ? d : 50d
+            candidate = (current / df) * rand(Chisq(df))
+            h = log(candidate / current)
+            correction = h + df * (sinh(h) - h)
+        else
+            candidate = rand(proposal)
+            correction = logpdf(proposal, current) - logpdf(proposal, candidate)
+        end
+        log_acceptance = correction +
             loglikelihood(sample, candidate) - loglikelihood(sample, current) +
             logpdf(vp.σ²_prior, candidate) - logpdf(vp.σ²_prior, current)
         if -randexp() < log_acceptance
@@ -21,7 +29,7 @@ end
 
 function impute!(vp, sample)
     current = sample.Z̄
-    proposal = E.proposal_dist(vp.imputation_mh, sample, vp.σ²)
+    proposal = E.proposal_dist(vp.imputation_mh, sample, vp.σ²) + mean(vp.realized_pt)
     for _ in Base.OneTo(vp.imputation_mh.mh_steps)
         candidate = rand(proposal)
         log_acceptance = logpdf(proposal, current) - logpdf(proposal, candidate) +
@@ -50,10 +58,11 @@ end
         actual = gc.vp
         expected = deepcopy(actual)
         Random.seed!(96100 + seed)
-        reference = PolyaMHReference.variance!(expected, data)
+        d = isodd(seed) ? 0 : sum(x -> dof(x.S²), data)
+        reference = PolyaMHReference.variance!(expected, data, d)
         next_random = rand(10)
         Random.seed!(96100 + seed)
-        @test E.sample_variance!(actual, data) == reference
+        @test E.sample_variance!(actual, data, d) == reference
         @test actual.σ² == expected.σ²
         @test rand(10) == next_random
         actual.realized_pt *= sqrt(actual.σ²)

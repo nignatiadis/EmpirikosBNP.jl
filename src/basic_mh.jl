@@ -66,8 +66,9 @@ function StatsBase.sample!(vp::VariancePolyaSampler)
     sample_posterior_polya_tree!(vp) # normalizes to variance 1?
     sample_variance!(vp)
     vp.realized_pt = vp.realized_pt * sqrt(vp.σ²)
+    center = imputation_center(vp)
     for z in vp.data
-        impute_zbar!(vp, z)
+        impute_zbar!(vp, z, center)
     end
 end
 
@@ -81,41 +82,32 @@ function sample_posterior_polya_tree!(vp::VariancePolyaSampler, σ² = vp.σ²)
    vp.realized_pt = realized_pt / std(realized_pt)
 end
 
-function sample_variance!(vp, data=vp.data)
-    transition_prev = vp.σ²
-    proposal_d = proposal_dist(vp.variance_mh)
-    steps = vp.variance_mh.mh_steps
-
-    var_iid = VarianceIIDSample(IIDSample(data), vp.realized_pt)
-    steps <= 0 && return transition_prev
-    current_loglik = loglikelihood(var_iid, transition_prev)
-    current_logq = logpdf(proposal_d, transition_prev)
-    current_logprior = logpdf(vp.σ²_prior, transition_prev)
-
-    for _ in Base.OneTo(steps)
-        candidate = rand(proposal_d)
-        candidate_loglik = loglikelihood(var_iid, candidate)
-        candidate_logq = logpdf(proposal_d, candidate)
-        candidate_logprior = logpdf(vp.σ²_prior, candidate)
-
-        logα = current_logq -
-               candidate_logq +
-               candidate_loglik - current_loglik +
-               candidate_logprior -
-               current_logprior
-
-        if -Random.randexp() < logα
-            transition_prev = candidate
-            current_loglik = candidate_loglik
-            current_logq = candidate_logq
-            current_logprior = candidate_logprior
+function sample_variance!(vp, data=vp.data, d=0)
+    vp.variance_mh.mh_steps <= 0 && return vp.σ²
+    y = VarianceIIDSample(IIDSample(data), vp.realized_pt)
+    logtarget(v) = loglikelihood(y, v) + logpdf(vp.σ²_prior, v)
+    broad = proposal_dist(vp.variance_mh)
+    v = vp.σ²
+    current = logtarget(v)
+    for step in 1:vp.variance_mh.mh_steps
+        # For a cluster with d residual degrees of freedom, take two local
+        # steps after the independence proposal. Each starts at the latest v.
+        df = step == 2 ? d : step == 3 ? 50d : 0
+        forward = df == 0 ? broad : (v / df) * Chisq(df)
+        u = rand(forward)
+        reverse = df == 0 ? broad : (u / df) * Chisq(df)
+        proposed = logtarget(u)
+        if -randexp() < proposed - current + logpdf(reverse, v) - logpdf(forward, u)
+            v, current = u, proposed
         end
     end
-    vp.σ² = transition_prev
-    transition_prev
+    vp.σ² = v
 end
 
-function impute_zbar!(vp, config_sample::ConfigurationSample)
+# A tree with median zero need not have mean zero.
+imputation_center(vp) = vp.base_polya.median_centered ? mean(vp.realized_pt) : 0.0
+
+function impute_zbar!(vp, config_sample::ConfigurationSample, center = imputation_center(vp))
     transition_prev = config_sample.Z̄
     realized_pt = vp.realized_pt
 
@@ -123,7 +115,7 @@ function impute_zbar!(vp, config_sample::ConfigurationSample)
     #    throw(ArgumentError("sqrt(σ²) = $(sqrt(vp.σ²)) does not match std(realized_pt) = $(std(realized_pt))"))
     #end
 
-    proposal_d = proposal_dist(vp.imputation_mh, config_sample, vp.σ²) 
+    proposal_d = proposal_dist(vp.imputation_mh, config_sample, vp.σ²) + center
     steps = vp.imputation_mh.mh_steps
     steps <= 0 && return transition_prev
     current_loglik = logpdf(realized_pt, config_sample, transition_prev)

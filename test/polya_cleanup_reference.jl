@@ -22,7 +22,7 @@ function sweep!(gc)
         variance_mh = vp.variance_mh
         variance_mh = @set variance_mh.default_dist = Empirikos.posterior(comp.sample, gc.prior)
         vp.variance_mh = variance_mh
-        σ² = E.sample_variance!(vp, gc.scratch)
+        σ² = E.sample_variance!(vp, gc.scratch, dof(comp.sample))
         σ = sqrt(σ²)
         comp = @set comp.param = σ²
         gc.components[comp_idx] = comp

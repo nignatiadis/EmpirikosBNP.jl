@@ -52,6 +52,25 @@ end
 
 
 
+# Give the terminal cells their Normal probabilities on the original partition.
+function start_at_normal!(gc::NealAlgorithm8Polya, a)
+    pt = gc.vp.base_polya
+    bounds = [pt.symmetrized ? 0.0 : -Inf; pt.stored_splits[end]; Inf]
+    mass = [exp(ULogarithmic, logdiffcdf(Normal(0, a), r, l))
+        for (l, r) in zip(bounds, Iterators.drop(bounds, 1))]
+    splits = copy.(gc.vp.realized_pt.ρ.θs)
+    for j in pt.J:-1:1
+        parent = mass[1:2:end] .+ mass[2:2:end]
+        splits[j] .= mass ./ repeat(parent, inner=2)
+        mass = parent
+    end
+    pt.median_centered && fill!(splits[1], 0.5)
+    tree = PolyaTree(pt, splits)
+    gc.vp.realized_pt = tree / std(tree)
+    foreach(x -> x.Z̄ = 0.0, gc.data)
+    gc
+end
+
 function StatsBase.sample!(gc::NealAlgorithm8Polya, i::Int)
     m = gc.m
     logm = log(m)
@@ -174,6 +193,7 @@ function StatsBase.sample!(neal8polya::NealAlgorithm8Polya)
 
     # The raw tree is fixed throughout the component updates.
     s = std(vp.realized_pt.ρ)
+    tree_mean = imputation_center(vp)
     for (comp_idx, comp) in enumerate(neal8polya.components)
         if isempty(comp)
             continue
@@ -196,7 +216,7 @@ function StatsBase.sample!(neal8polya::NealAlgorithm8Polya)
         variance_mh = @set variance_mh.default_dist =
             Empirikos.posterior(comp.sample, neal8polya.prior)
         vp.variance_mh = variance_mh
-        σ² = sample_variance!(vp, neal8polya.scratch)
+        σ² = sample_variance!(vp, neal8polya.scratch, dof(comp.sample))
         σ = sqrt(σ²)
         comp = @set comp.param = σ²
         neal8polya.components[comp_idx] = comp
@@ -204,7 +224,7 @@ function StatsBase.sample!(neal8polya::NealAlgorithm8Polya)
         vp.realized_pt = vp.realized_pt * σ  # needed?
 
         for sample in neal8polya.scratch
-            impute_zbar!(vp, sample)
+            impute_zbar!(vp, sample, σ * tree_mean)
         end
 
         vp.realized_pt = vp.realized_pt / (abs(vp.realized_pt.σ) * s)
@@ -276,11 +296,12 @@ _counting_pvals(samples::NealAlgorithm8PolyaSamples, mu_hats) = _counting_pvals(
 
 # Sum over the given draws of each unit's null tail probability given the draw's tree and
 # the unit's cluster variance. Divided by the number of draws: the Rao-Blackwellized p-values.
-function _rb_pval_sums(samples::NealAlgorithm8PolyaSamples, mu_hats, draws = axes(samples.Zs_mat, 2))
-    sums = zeros(length(mu_hats))
+function _rb_pval_sums(samples::NealAlgorithm8PolyaSamples, ts, draws = axes(samples.Zs_mat, 2);
+                       configs = samples.gc.data)
+    sums = zeros(length(ts))
     for b in draws
         σs = [sqrt(samples.components[b][k].param) for k in @view samples.assignments[:, b]]
-        sums .+= _pval_custom.(samples.gc.data, mu_hats, σs, Ref(samples.realized_pts[b]))
+        sums .+= _pval_custom.(configs, ts, σs, Ref(samples.realized_pts[b]))
     end
     sums
 end
@@ -294,8 +315,20 @@ function _pval_fun(samples::NealAlgorithm8PolyaSamples, mu_hats; method = :monte
     throw(ArgumentError("method must be :monte_carlo or :integration, got :$method"))
 end
 
-_pval_fun_median(samples::NealAlgorithm8PolyaSamples, mu_hats, median_hats) =
-    _counting_pvals(samples.Zs_mat .- mu_hats .+ median_hats, median_hats)
+# At a proposed null median t the observations are t + (Zᵢⱼ - medianᵢ).
+_median_config(x::ConfigurationSample, zbar, med) =
+    ConfigurationSample(x.configuration .+ (zbar - med), x.S², med)
+
+function _pval_fun_median(samples::NealAlgorithm8PolyaSamples, mu_hats, median_hats;
+                          method = :monte_carlo, draws = axes(samples.Zs_mat, 2))
+    if method === :integration
+        configs = _median_config.(samples.gc.data, mu_hats, median_hats)
+        return _rb_pval_sums(samples, median_hats, draws; configs) ./ length(draws)
+    elseif method === :monte_carlo
+        return _counting_pvals(view(samples.Zs_mat, :, draws) .- mu_hats .+ median_hats, median_hats)
+    end
+    throw(ArgumentError("method must be :monte_carlo or :integration, got :$method"))
+end
 
 # Two-sided null tail probability of the location given the configuration, when the
 # noise distribution is realized_pt * σ.

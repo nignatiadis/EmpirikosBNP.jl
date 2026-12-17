@@ -23,3 +23,28 @@
     @test E._pval_fun(samples, T; method = :integration) == E._rb_pvals(samples, T)
     @test_throws ArgumentError E._pval_fun(samples, T; method = :adaptive)
 end
+
+@testset "Tail probabilities for the sample median" begin
+    E = EmpirikosBNP
+    Z = [[-0.8, -0.5, -0.1, 2.0], [-0.6, 0.1, 0.5, 1.7], [-0.7, -0.1, 0.1, 0.2]]
+    m, t = mean.(Z), median.(Z)
+    data = E.ConfigurationSample.(E.IIDSample.(Z))
+    pt = PolyaTreeDistribution(base = TDist(8)/std(TDist(8)), J = 3,
+        symmetrized = false, median_centered = true)
+    Random.seed!(42)
+    dp = E.NealAlgorithm2(ScaledChiSquareSample.(data))
+    gc = E.NealAlgorithm8Polya(data; base_polya = pt, neal_cp = dp)
+    E.start_at_normal!(gc, 0.5)
+    samples = fit!(gc, false; burnin = 4, samples = 10)
+    draws = 2:2:10
+    # Independently integrate with the original observations centered at their medians.
+    function tail(i, b)
+        σ = sqrt(samples.components[b][samples.assignments[i, b]].param)
+        config = E.ConfigurationSample(configuration = Z[i] .- t[i])
+        reference_pvalue(config, t[i], samples.realized_pts[b] * σ)
+    end
+    p = E._pval_fun_median(samples, m, t; method = :integration, draws)
+    @test p ≈ [mean(tail(i, b) for b in draws) for i in eachindex(t)] rtol = 1e-9
+    @test p[3] ≈ 1
+    @test E._pval_fun_median(samples, m, t) == E._counting_pvals(samples.Zs_mat .- m .+ t, t)
+end
